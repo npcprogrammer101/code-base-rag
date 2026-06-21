@@ -204,4 +204,4 @@ Every model runs locally through Ollama and a local reranker — no API keys, no
 
 ## License
 
-[MIT](./LICENSE)
+[APACHE 2.0](./LICENSE)
