@@ -20,7 +20,13 @@ Requirements:
 
 import os
 import sys
+import logging
 from pathlib import Path
+
+# Silence per-request HTTP logging from httpx (used by the Ollama client),
+# which otherwise clutters the CLI with "HTTP Request: POST ..." lines.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter, Language
@@ -50,14 +56,17 @@ from prompt_toolkit.completion import WordCompleter
 from prompt_toolkit.styles import Style as PTStyle
 
 # ---- Config ----
-REPO_PATH = "./express"            # <-- point this at the codebase to index
+REPO_PATH = "./examples/express"        # <-- point this at the codebase to index
 DB_DIR = "./chroma_db"             # where the vector store persists
 EMBED_MODEL = "nomic-embed-text"   # local, free embeddings
 LLM_MODEL = "llama3.1:8b"          # local, free LLM via Ollama
 K = 8                              # final chunks sent to the LLM after reranking
-RERANK_CANDIDATES = 30             # how many candidates to fetch before reranking
-RERANK_MODEL = "mixedbread-ai/mxbai-rerank-base-v2"  # local cross-encoder reranker
+RERANK_CANDIDATES = 50             # how many candidates to fetch before reranking
 USE_RERANKER = True                # set False to skip reranking (faster, lower quality)
+# Reranking uses FlashRank by default (fast, ONNX, reliable). RERANK_MODEL is
+# only the FALLBACK model, tried if FlashRank can't load. It's left as mxbai
+# but note mxbai-via-rerankers has a broken score head, so FlashRank is primary.
+RERANK_MODEL = "mixedbread-ai/mxbai-rerank-base-v2"  # fallback reranker only
 CHUNK_SIZE = 2800                  # characters per chunk (large enough to keep
                                    # a whole method + its doc-comment together)
 CHUNK_OVERLAP = 400                # overlap between chunks
@@ -333,39 +342,67 @@ class RerankingRetriever(BaseRetriever):
             return candidates[: self.k]
 
         docs_text = [d.page_content for d in candidates]
-        # mxbai v2 supports a code-aware instruction — use it.
-        results = self.reranker.rank(
-            query=query,
-            documents=docs_text,
-            instruction="Find the code that best answers the question about how the implementation works.",
-            return_documents=False,
-            top_k=self.k,
-        )
-        # results carry the original index; map back to the Document objects.
+        # The `rerankers` library: rank(query, docs) -> RankedResults.
+        # Each result exposes the original index via `doc_id`.
+        ranked = self.reranker.rank(query=query, docs=docs_text)
+
         reranked = []
-        for r in results:
-            idx = getattr(r, "index", None)
-            if idx is None and isinstance(r, dict):
-                idx = r.get("index")
-            if idx is not None and 0 <= idx < len(candidates):
+        # top_k() returns the best results in ranked order.
+        try:
+            top = ranked.top_k(self.k)
+        except Exception:
+            top = getattr(ranked, "results", ranked)[: self.k]
+
+        for r in top:
+            # In `rerankers`, each Result wraps a Document carrying doc_id,
+            # which is the original index we passed in. Handle both the
+            # result-level and document-level locations across versions.
+            idx = getattr(r, "doc_id", None)
+            if idx is None:
+                doc = getattr(r, "document", None)
+                idx = getattr(doc, "doc_id", None)
+            if isinstance(idx, int) and 0 <= idx < len(candidates):
                 reranked.append(candidates[idx])
         return reranked or candidates[: self.k]
 
 
 def _load_reranker():
-    """Load the mxbai cross-encoder reranker. Returns None if unavailable
-    so the agent degrades gracefully to hybrid-only retrieval."""
+    """Load a cross-encoder reranker via the `rerankers` unified library.
+    Tries FlashRank first — a purpose-built ONNX reranker that's fast on
+    CPU/Mac and has intact scoring weights. Falls back to the mxbai model if
+    FlashRank is unavailable. (mxbai loaded via `rerankers` has a known issue:
+    it maps to a Qwen2ForSequenceClassification with a randomly initialized
+    score head, producing meaningless scores — so it's the fallback, not the
+    default.) Returns None if no reranker loads, so the agent degrades to
+    hybrid-only retrieval."""
     if not USE_RERANKER:
         return None
+
     try:
-        from mxbai_rerank import MxbaiRerankV2
-        console.print(f"[dim]Loading reranker ({RERANK_MODEL})... "
-                      "first run downloads the model.[/dim]")
-        return MxbaiRerankV2(RERANK_MODEL)
-    except Exception as e:
-        console.print(f"[yellow]Reranker unavailable ({e}). "
-                      "Falling back to hybrid retrieval without reranking.[/yellow]")
+        from rerankers import Reranker
+    except ImportError:
+        console.print("[yellow]`rerankers` not installed — skipping reranking. "
+                      "Install with: pip install \"rerankers[transformers]\"[/yellow]")
         return None
+
+    # FlashRank first: it's a purpose-built reranker (ONNX), fast on CPU/Mac,
+    # and avoids the broken-score-head problem that mxbai-via-rerankers hits
+    # (mxbai loads as a Qwen2ForSequenceClassification with a randomly
+    # initialized score head, producing meaningless relevance scores).
+    attempts = [
+        ("flashrank", {}),
+        (RERANK_MODEL, {"model_type": "cross-encoder"}),
+    ]
+    for model_name, kwargs in attempts:
+        try:
+            console.print(f"[dim]Loading reranker ({model_name})... "
+                          "first run downloads the model.[/dim]")
+            return Reranker(model_name, **kwargs)
+        except Exception as e:
+            console.print(f"[yellow]Reranker '{model_name}' failed to load ({e}).[/yellow]")
+
+    console.print("[yellow]No reranker available — using hybrid retrieval only.[/yellow]")
+    return None
 
 
 def build_retriever(vectorstore, chunks):

@@ -6,6 +6,9 @@ env/
 # Vector store + BM25 chunk sidecar (regenerable, large, binary)
 chroma_db/
 
+# Flashrank Cache
+.flashrank_cache/
+
 # The codebase being indexed — don't commit someone else's repo into yours
 target_repo/
 
